@@ -328,7 +328,7 @@ def score(c, facts, text, images):
         if with_images:
             content += [{"type": "image", "source": {"type": "url", "url": u}} for u in images]
         msg = client.messages.create(model=MODEL, max_tokens=2000, system=SCORING_PROMPT,
-                                     thinking={"type": "disabled"},
+                                     thinking={"type": "between_tools"},
                                      messages=[{"role": "user", "content": content}])
         raw = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text")
         if "{" not in raw:
