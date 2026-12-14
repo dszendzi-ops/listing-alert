@@ -41,7 +41,7 @@ AREAS = {
 SUB_SLUG = {2: "1+kk", 3: "1+1", 4: "2+kk", 5: "2+1", 6: "3+kk", 7: "3+1", 8: "4+kk",
             9: "4+1", 10: "5+kk", 11: "5+1", 12: "6-a-vice", 16: "atypicky"}
 
-API = "https://www.sreality.cz/api/cs/v2/estates"
+API = "https://www.sreality.cz/api/v1/estates"
 HEADERS = {"User-Agent": "Mozilla/5.0 (personal listing alert; low volume)"}
 
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
@@ -64,138 +64,143 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False)
 
 
-# ---------------------------------------------------------------- Sreality
-def fetch_district(district_id, max_price, simple=False):
-    """All flats for sale in one district inside the size and price band.
-    simple=True drops the server-side size/price filters (they are applied in parse() anyway)."""
-    out, page = [], 1
-    while page <= (20 if simple else 10):
-        params = {
-            "category_main_cb": 1,          # flats
-            "category_type_cb": 1,          # sale
-            "locality_region_id": 10,       # Praha
-            "locality_district_id": district_id,
-            "per_page": 60,
-            "page": page,
-            "tms": int(time.time() * 1000),
-        }
-        if not simple:
-            params["usable_area"] = f"{MIN_M2}|{MAX_M2}"
-            params["czk_price_summary_order2"] = f"0|{max_price}"
-        r = requests.get(API, params=params, headers=HEADERS, timeout=30)
+# ---------------------------------------------------------------- Sreality (v1 feed)
+def fetch_district(district_id):
+    """All flats for sale in one Prague district (the feed returns 100 per page)."""
+    out, offset = [], 0
+    while offset < 3000:
+        params = {"category_main_cb": 1, "category_type_cb": 1, "locality_region_id": 10,
+                  "locality_district_id": district_id, "limit": 100, "offset": offset}
+        r = requests.get(f"{API}/search", params=params, headers=HEADERS, timeout=40)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
-        estates = r.json().get("_embedded", {}).get("estates", [])
-        out.extend(estates)
-        if len(estates) < 60:
+        data = r.json()
+        results = data.get("results") or []
+        out.extend(results)
+        total = (data.get("pagination") or {}).get("total", 0)
+        offset += len(results)
+        if not results or offset >= total:
             break
-        page += 1
         time.sleep(1)
     return out
-
-
-def discover():
-    """Print the shape of Sreality's newer v1 search feed so the parser can be adapted.
-    Only public listing data is printed."""
-    base = "https://www.sreality.cz/api/v1/estates/search"
-    tries = [
-        {"category_main_cb": 1, "category_type_cb": 1, "locality_region_id": 10, "locality_district_id": 5002, "per_page": 3, "offset": 0},
-        {"category_main_cb": 1, "category_type_cb": 1, "locality_region_id": 10, "per_page": 3},
-        {"per_page": 3},
-    ]
-    for i, params in enumerate(tries, 1):
-        try:
-            r = requests.get(base, params=params, headers=HEADERS, timeout=30)
-            print(f"Discover {i}: HTTP {r.status_code}, {len(r.content)} bytes, params {params}")
-            if r.status_code != 200:
-                continue
-            data = r.json()
-            print("  top-level keys:", list(data)[:20] if isinstance(data, dict) else type(data).__name__)
-            items = None
-            if isinstance(data, dict):
-                for k, v in data.items():
-                    if isinstance(v, list) and v and isinstance(v[0], dict):
-                        items = v; print(f"  listings under key '{k}', {len(v)} items"); break
-                    if isinstance(v, dict):
-                        for k2, v2 in v.items():
-                            if isinstance(v2, list) and v2 and isinstance(v2[0], dict):
-                                items = v2; print(f"  listings under '{k}.{k2}', {len(v2)} items"); break
-                    if items: break
-                for k in ("pagination", "result_size", "total", "count", "meta"):
-                    if k in data:
-                        print(f"  {k}: {json.dumps(data[k], ensure_ascii=False)[:300]}")
-            if items:
-                print("  first listing:", json.dumps(items[0], ensure_ascii=False)[:2500])
-                hid = items[0].get("hash_id") or items[0].get("id") or items[0].get("hashId")
-                if hid:
-                    d = requests.get(f"https://www.sreality.cz/api/v1/estates/{hid}", headers=HEADERS, timeout=30)
-                    print(f"  detail HTTP {d.status_code}:", d.text[:2500] if d.status_code == 200 else "")
-            return
-        except Exception as exc:
-            print(f"Discover {i} failed: {type(exc).__name__}: {exc}")
-
-
-def probe():
-    """Print what Sreality answers to the simplest request, to diagnose blocks or API changes."""
-    try:
-        r = requests.get(API, params={"category_main_cb": 1, "category_type_cb": 1, "per_page": 1},
-                         headers=HEADERS, timeout=30)
-        print(f"Probe: HTTP {r.status_code}, type {r.headers.get('content-type', '?')}, "
-              f"{len(r.content)} bytes, final URL host {requests.utils.urlparse(r.url).netloc}")
-    except Exception as exc:
-        print(f"Probe failed: {type(exc).__name__}")
 
 
 def fetch_detail(hash_id):
     r = requests.get(f"{API}/{hash_id}", headers=HEADERS, timeout=30)
     r.raise_for_status()
-    return r.json()
+    return r.json().get("result") or {}
 
 
-def listing_url(e):
-    seo = e.get("seo", {})
-    sub = SUB_SLUG.get(seo.get("category_sub_cb"), "x")
-    return f"https://www.sreality.cz/detail/prodej/byt/{sub}/{seo.get('locality', 'x')}/{e['hash_id']}"
+def _num(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    if isinstance(v, dict):
+        for k in ("value_raw", "value", "amount"):
+            if isinstance(v.get(k), (int, float)) and not isinstance(v.get(k), bool):
+                return v[k]
+    return None
+
+
+def find_price(e):
+    for k in ("price_czk", "price_summary_czk", "price", "price_total_czk"):
+        n = _num(e.get(k))
+        if n:
+            return n
+    for k, v in e.items():   # any other price-like field that is a whole-flat amount
+        if "price" in k and "m2" not in k and "unit" not in k:
+            n = _num(v)
+            if n and n > 100_000:
+                return n
+    return None
+
+
+def listing_url(e, loc):
+    sub = (e.get("category_sub_cb") or {}).get("name", "byt").replace(" ", "-")
+    slug = "-".join(s for s in (loc.get("city_seo_name"), loc.get("citypart_seo_name"),
+                                loc.get("street_seo_name")) if s) or "praha"
+    return f"https://www.sreality.cz/detail/prodej/byt/{sub}/{slug}/{e['hash_id']}"
+
+
+STATS = {"no_price": 0, "keys_shown": False}
 
 
 def parse(e):
-    """Turn a raw Sreality item into a candidate dict, or None if it fails the basic rules."""
-    name = e.get("name", "")
-    locality = e.get("locality", "")
+    """Turn a raw listing into a candidate dict, or None if it fails the basic rules."""
+    name = e.get("advert_name") or e.get("name") or ""
+    loc = e.get("locality") or {}
     m_area = re.search(r"(\d+)\s*m²", name)
-    m_loc = re.search(r"Praha\s*(\d+)\s*-\s*([^,]+)", locality)
-    if not m_area or not m_loc:
+    district_text = loc.get("district") or ""
+    m_d = re.search(r"Praha\s*(\d+)", district_text)
+    cad = (loc.get("citypart") or "").strip()
+    if not m_area or not m_d:
         return None
-    area = int(m_area.group(1))
-    district = int(m_loc.group(1))
-    cad = m_loc.group(2).strip()
+    area, district = int(m_area.group(1)), int(m_d.group(1))
     if district not in AREAS or cad not in AREAS[district][2]:
         return None
-    price = e.get("price_czk", {}).get("value_raw") or e.get("price") or 0
-    if e.get("is_auction") or "podíl" in name.lower() or price < 500_000:
-        return None
     if not (MIN_M2 <= area <= MAX_M2):
+        return None
+    lname = name.lower()
+    if "podíl" in lname or "draž" in lname or any("auction" in k and e.get(k) for k in e):
+        return None
+    price = find_price(e)
+    if not price:
+        STATS["no_price"] += 1
+        if not STATS["keys_shown"]:
+            print("No price found; listing fields are:", sorted(k for k in e if "image" not in k))
+            STATS["keys_shown"] = True
+        return None
+    if price < 500_000:
         return None
     per_m2 = price / area
     if per_m2 > CAP_BY_DISTRICT.get(district, DEFAULT_CAP):
         return None
+    street = loc.get("street") or ""
+    images = ["https:" + u if u.startswith("//") else u for u in (e.get("advert_images") or [])][:4]
     return {
-        "id": str(e["hash_id"]), "name": name, "locality": locality, "district": district,
-        "cadastral": cad, "priority": AREAS[district][1], "area": area, "price": int(price),
-        "per_m2": int(per_m2), "url": listing_url(e),
+        "id": str(e["hash_id"]), "name": name,
+        "locality": ", ".join(s for s in (street, f"{district_text} - {cad}") if s),
+        "district": district, "cadastral": cad, "priority": AREAS[district][1], "area": area,
+        "price": int(price), "per_m2": int(per_m2), "url": listing_url(e, loc), "images": images,
     }
 
 
+def _find_named(obj, words):
+    """Look through the detail record for a field whose key mentions one of `words`."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if any(w in k.lower() for w in words):
+                if isinstance(v, dict) and "name" in v:
+                    return str(v["name"])
+                if isinstance(v, (str, int)):
+                    return str(v)
+            found = _find_named(v, words)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_named(v, words)
+            if found:
+                return found
+    return ""
+
+
+def _strip(obj):
+    """Detail record without images and long text, for Claude's key fields."""
+    if isinstance(obj, dict):
+        return {k: _strip(v) for k, v in obj.items()
+                if "image" not in k and k not in ("advert_description",) and v not in (None, "", [], {})}
+    if isinstance(obj, list):
+        return [_strip(v) for v in obj[:10]]
+    return obj
+
+
 def detail_fields(detail):
-    items = {i.get("name", ""): i.get("value") for i in detail.get("items", [])}
-    text = (detail.get("text") or {}).get("value", "")
-    images = []
-    for img in (detail.get("_embedded", {}).get("images") or [])[:4]:
-        links = img.get("_links", {})
-        href = (links.get("view") or links.get("self") or {}).get("href")
-        if href:
-            images.append(href)
-    return items, text, images
+    ownership = _find_named(detail, ("ownership", "vlastnictvi", "vlastnictví"))
+    text = detail.get("advert_description") or ""
+    facts = json.dumps(_strip(detail), ensure_ascii=False)[:5000]
+    return ownership, text, facts
 
 
 # ---------------------------------------------------------------- Claude
@@ -211,10 +216,9 @@ Reply with JSON only, no other text:
  "red_flags": "...", "fit": "flip | long-term let | pass - one line of reasoning", "score": 1-10}"""
 
 
-def score(c, items, text, images):
+def score(c, facts, text, images):
     import anthropic
     client = anthropic.Anthropic()
-    facts = "\n".join(f"{k}: {v}" for k, v in items.items() if isinstance(v, (str, int, float)))
     body = (f"{c['name']}\n{c['locality']}\nPrice CZK {c['price']:,} ({c['per_m2']:,}/m2)\n\n"
             f"Key fields:\n{facts}\n\nDescription:\n{text[:4000]}")
 
@@ -285,26 +289,20 @@ def main():
 
     raw_total, candidates = 0, []
     for district, (did, _, _) in AREAS.items():
-        max_price = MAX_M2 * CAP_BY_DISTRICT.get(district, DEFAULT_CAP)
         try:
-            estates = fetch_district(did, max_price)
+            estates = fetch_district(did)
         except Exception as exc:
-            print(f"District {district}: filtered fetch failed ({exc}); retrying without filters")
-            try:
-                estates = fetch_district(did, max_price, simple=True)
-            except Exception as exc2:
-                print(f"District {district}: fetch failed ({exc2})")
-                continue
+            print(f"District {district}: fetch failed ({exc})")
+            continue
         raw_total += len(estates)
         candidates += [c for c in (parse(e) for e in estates) if c]
         time.sleep(1)
 
-    print(f"Fetched {raw_total} listings, {len(candidates)} pass price/size/area rules")
+    print(f"Fetched {raw_total} listings, {len(candidates)} pass price/size/area rules"
+          + (f"; {STATS['no_price']} in-area listings had no readable price" if STATS["no_price"] else ""))
 
     # Health check: nothing at all came back
     if raw_total == 0:
-        probe()
-        discover()
         state["empty_runs"] = state.get("empty_runs", 0) + 1
         if state["empty_runs"] >= 6 and state.get("health_sent") != today:
             send_email("Listing alert: no listings found for an hour",
@@ -324,11 +322,11 @@ def main():
                 continue                      # already alerted, no drop
             old_price = prev["price"]
 
+        images = c.pop("images", [])
         try:
-            items, text, images = detail_fields(fetch_detail(c["id"]))
+            ownership, text, facts = detail_fields(fetch_detail(c["id"]))
         except Exception:
-            items, text, images = {}, "", []
-        ownership = str(items.get("Vlastnictví", ""))
+            ownership, text, facts = "", "", ""
         record = {**c, "first_seen": prev["first_seen"] if prev else today, "day": today}
 
         if "družstev" in ownership.lower():
@@ -341,7 +339,7 @@ def main():
             listings[c["id"]] = record
             continue
 
-        verdict = score(c, items, text, images)
+        verdict = score(c, facts, text, images)
         record.update({"score": verdict.get("score", 0), "fit": verdict.get("fit", "")})
         listings[c["id"]] = record
         prefix = "Price drop · " if old_price else ""
