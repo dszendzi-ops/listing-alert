@@ -2,9 +2,14 @@ name: Listing alert
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may start runs a few minutes late)
-  workflow_dispatch:          # lets you press "Run workflow" by hand
+    - cron: "0 6 * * *"   # 08:00 Prague in summer (the script skips it in winter)
+    - cron: "0 7 * * *"   # 08:00 Prague in winter (the script skips it in summer)
+  workflow_dispatch:      # lets you press "Run workflow" by hand
     inputs:
+      test_verdict:
+        description: "Test: email Claude's verdict on one current match"
+        type: boolean
+        default: false
       dry_run:
         description: "Dry run (no emails)"
         type: boolean
@@ -17,7 +22,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -43,6 +48,7 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          TEST_VERDICT: ${{ inputs.test_verdict && '1' || '' }}
 
       - name: Save list of seen listings
         if: always() && hashFiles('seen.json') != ''
