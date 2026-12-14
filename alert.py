@@ -163,6 +163,7 @@ def parse(e):
         "locality": ", ".join(s for s in (street, f"{district_text} - {cad}") if s),
         "district": district, "cadastral": cad, "priority": AREAS[district][1], "area": area,
         "price": int(price), "per_m2": int(per_m2), "url": listing_url(e, loc), "images": images,
+        "source": "Sreality",
     }
 
 
@@ -201,6 +202,98 @@ def detail_fields(detail):
     text = detail.get("advert_description") or ""
     facts = json.dumps(_strip(detail), ensure_ascii=False)[:5000]
     return ownership, text, facts
+
+
+# ---------------------------------------------------------------- Bezrealitky (GraphQL feed)
+BZ_API = "https://api.bezrealitky.cz/graphql/"
+BZ_HEADERS = {"Content-Type": "application/json", "Accept": "application/json", **HEADERS}
+BZ_LIST_FULL = """
+query AdvertList($limit: Int, $offset: Int) {
+  listAdverts(offerType: [PRODEJ], estateType: [BYT], regionOsmIds: ["R435541"],
+              ownership: [OSOBNI], surfaceFrom: %d, surfaceTo: %d,
+              limit: $limit, offset: $offset, order: TIMEORDER_DESC) {
+    totalCount
+    list { id uri price surface address(locale: CS) disposition ownership mainImage { url } }
+  }
+}""" % (MIN_M2, MAX_M2)
+BZ_LIST_MINIMAL = """
+query AdvertList($limit: Int, $offset: Int) {
+  listAdverts(offerType: [PRODEJ], estateType: [BYT], regionOsmIds: ["R435541"],
+              limit: $limit, offset: $offset, order: TIMEORDER_DESC) {
+    totalCount
+    list { id uri price surface address(locale: CS) }
+  }
+}"""
+BZ_DETAIL = """
+query Advert($id: ID!) {
+  advert(id: $id) { description(locale: CS) ownership etage lift condition publicImages { url } }
+}"""
+
+
+def _bz_post(query, variables):
+    r = requests.post(BZ_API, json={"query": query, "variables": variables}, headers=BZ_HEADERS, timeout=40)
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    data = r.json()
+    if data.get("errors"):
+        raise RuntimeError("; ".join(e.get("message", "?") for e in data["errors"])[:400])
+    return data["data"]
+
+
+def fetch_bezrealitky():
+    for label, query in (("full", BZ_LIST_FULL), ("minimal", BZ_LIST_MINIMAL)):
+        try:
+            out, offset = [], 0
+            while offset < 3000:
+                d = _bz_post(query, {"limit": 100, "offset": offset})["listAdverts"]
+                batch = d.get("list") or []
+                out += batch
+                offset += len(batch)
+                if not batch or offset >= (d.get("totalCount") or 0):
+                    break
+                time.sleep(1)
+            return out
+        except Exception as exc:
+            print(f"Bezrealitky {label} query failed: {exc}")
+    return []
+
+
+def parse_bz(a):
+    addr = a.get("address") or ""
+    m = re.search(r"Praha\s*(\d+)\s*[-–]\s*([^,]+)", addr)
+    area, price = a.get("surface"), a.get("price")
+    if not m or not area or not price:
+        return None
+    district, cad = int(m.group(1)), m.group(2).strip()
+    if district not in AREAS or cad not in AREAS[district][2]:
+        return None
+    area = float(area)
+    if not (MIN_M2 <= area <= MAX_M2) or price < 500_000:
+        return None
+    if "DRUZ" in str(a.get("ownership") or "").upper():
+        return None
+    per_m2 = price / area
+    if per_m2 > CAP_BY_DISTRICT.get(district, DEFAULT_CAP):
+        return None
+    img = (a.get("mainImage") or {}).get("url")
+    disp = str(a.get("disposition") or "").replace("DISP_", "").replace("_", "+").lower()
+    return {
+        "id": f"bz-{a['id']}", "name": f"Prodej bytu {disp} {int(area)} m²".replace("  ", " "),
+        "locality": addr, "district": district, "cadastral": cad, "priority": AREAS[district][1],
+        "area": int(area), "price": int(price), "per_m2": int(per_m2), "source": "Bezrealitky",
+        "url": f"https://www.bezrealitky.cz/nemovitosti-byty-domy/{a.get('uri') or a['id']}",
+        "images": [img] if img else [],
+    }
+
+
+def bz_detail(bz_id):
+    try:
+        d = _bz_post(BZ_DETAIL, {"id": bz_id.removeprefix("bz-")})["advert"] or {}
+    except Exception as exc:
+        return "", "", f"(details unavailable: {exc})", []
+    imgs = [i.get("url") for i in (d.get("publicImages") or []) if i.get("url")][:4]
+    facts = json.dumps({k: d.get(k) for k in ("ownership", "etage", "lift", "condition")}, ensure_ascii=False)
+    return str(d.get("ownership") or ""), d.get("description") or "", facts, imgs
 
 
 # ---------------------------------------------------------------- Claude
@@ -253,120 +346,132 @@ def send_email(subject, html):
         s.sendmail(EMAIL_FROM, EMAIL_TO, msg.as_string())
 
 
-def label(c):
-    return f"P{c['district']} · {c['cadastral']} · {c['area']} m²"
-
-
-def alert_html(c, v, image, old_price=None):
+def card_html(c, v, image, old_price=None):
     drop = (f"<p><b>Price drop:</b> CZK {old_price:,} → {c['price']:,}</p>" if old_price else "")
     rows = "".join(f"<tr><td><b>{escape(k.replace('_', ' ').title())}</b></td><td>{escape(str(v.get(k, '')))}</td></tr>"
                    for k in ["condition", "ownership", "floor_lift", "area_check", "red_flags", "fit", "score"])
-    img = f'<p><img src="{escape(image)}" width="480"></p>' if image else ""
-    return (f"<h3>{escape(c['name'])}</h3><p>{escape(c['locality'])} · priority {c['priority']}</p>"
+    img = f'<p><img src="{escape(image)}" width="420"></p>' if image else ""
+    return (f"<hr><h3>P{c['district']} · {escape(c['cadastral'])} · {escape(c['name'])}</h3>"
+            f"<p>{escape(c['locality'])} · priority {c['priority']} · {escape(c.get('source', ''))}</p>"
             f"<p><b>CZK {c['price']:,}</b> · {c['per_m2']:,} CZK/m²</p>{drop}{img}"
             f"<table cellpadding='4'>{rows}</table>"
-            f"<p><a href='{escape(c['url'])}'>Open on Sreality</a></p>")
+            f"<p><a href='{escape(c['url'])}'>Open listing</a></p>")
 
 
-def digest_html(entries):
+def table_html(entries):
     rows = "".join(
         f"<tr><td>P{e['district']}</td><td>{escape(e['cadastral'])}</td><td>{e['area']} m²</td>"
-        f"<td>{e['price']:,}</td><td>{e['per_m2']:,}</td><td>{e.get('score', '')}</td>"
-        f"<td>{escape(str(e.get('fit', '')))}</td><td><a href='{escape(e['url'])}'>link</a></td></tr>"
+        f"<td>{e['price']:,}</td><td>{e['per_m2']:,}</td><td>{escape(e.get('source', ''))}</td>"
+        f"<td><a href='{escape(e['url'])}'>link</a></td></tr>"
         for e in entries)
     return ("<table cellpadding='4' border='1' style='border-collapse:collapse'>"
             "<tr><th>District</th><th>Area</th><th>Size</th><th>Price CZK</th><th>CZK/m²</th>"
-            f"<th>Score</th><th>Fit</th><th></th></tr>{rows}</table>")
+            f"<th>Source</th><th></th></tr>{rows}</table>")
+
+
+def details_for(c):
+    """ownership, description, key facts, photo URLs for one candidate."""
+    if c.get("source") == "Bezrealitky":
+        own, text, facts, imgs = bz_detail(c["id"])
+        return own, text, facts, imgs or c.get("images", [])
+    try:
+        own, text, facts = detail_fields(fetch_detail(c["id"]))
+    except Exception:
+        own, text, facts = "", "", ""
+    return own, text, facts, c.get("images", [])
 
 
 # ---------------------------------------------------------------- main
 def main():
     state = load_state()
     listings = state["listings"]
-    first_run = not listings
     now = datetime.now(PRAGUE)
     today = now.strftime("%Y-%m-%d")
+    scheduled = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+    test_verdict = os.environ.get("TEST_VERDICT", "") == "1"
 
-    raw_total, candidates = 0, []
+    # Two UTC triggers cover 8:00 Prague in winter and summer; run once, between 8:00 and 9:59.
+    if scheduled and (now.hour not in (8, 9) or state.get("last_run") == today):
+        print("Not the morning slot, skipping")
+        return
+
+    sr_total, candidates = 0, []
     for district, (did, _, _) in AREAS.items():
         try:
             estates = fetch_district(did)
         except Exception as exc:
-            print(f"District {district}: fetch failed ({exc})")
+            print(f"Sreality district {district}: fetch failed ({exc})")
             continue
-        raw_total += len(estates)
+        sr_total += len(estates)
         candidates += [c for c in (parse(e) for e in estates) if c]
         time.sleep(1)
+    bz_raw = fetch_bezrealitky()
+    bz = [c for c in (parse_bz(a) for a in bz_raw) if c]
+    candidates += bz
+    print(f"Sreality {sr_total} fetched; Bezrealitky {len(bz_raw)} fetched; "
+          f"{len(candidates)} pass the rules ({len(bz)} from Bezrealitky)")
 
-    print(f"Fetched {raw_total} listings, {len(candidates)} pass price/size/area rules"
-          + (f"; {STATS['no_price']} in-area listings had no readable price" if STATS["no_price"] else ""))
+    candidates.sort(key=lambda x: (x["priority"], x["per_m2"]))
 
-    # Health check: nothing at all came back
-    if raw_total == 0:
-        state["empty_runs"] = state.get("empty_runs", 0) + 1
-        if state["empty_runs"] >= 6 and state.get("health_sent") != today:
-            send_email("Listing alert: no listings found for an hour",
-                       "<p>Sreality returned nothing for 6 runs in a row. The API may have changed.</p>")
-            state["health_sent"] = today
-        save_state(state)
+    if test_verdict:
+        for c in candidates:
+            own, text, facts, imgs = details_for(c)
+            if "družstev" in own.lower() or "DRUZ" in own.upper():
+                continue
+            v = score(c, facts, text, imgs)
+            send_email(f"TEST verdict · {label(c)} · Claude {v.get('score', '?')}/10",
+                       card_html(c, v, imgs[0] if imgs else None))
+            print(f"Test verdict sent (score {v.get('score', '?')})")
+            break
         return
-    state["empty_runs"] = 0
 
-    new_alerts = 0
-    baseline = []
-    for c in sorted(candidates, key=lambda x: (x["priority"], x["per_m2"])):
+    bz_first = not any(k.startswith("bz-") for k in listings)
+    scored, baseline = [], []
+    for c in candidates:
         prev = listings.get(c["id"])
         old_price = None
         if prev:
             if c["price"] >= prev["price"]:
-                continue                      # already alerted, no drop
+                continue
             old_price = prev["price"]
-
         images = c.pop("images", [])
-        try:
-            ownership, text, facts = detail_fields(fetch_detail(c["id"]))
-        except Exception:
-            ownership, text, facts = "", "", ""
         record = {**c, "first_seen": prev["first_seen"] if prev else today, "day": today}
-
-        if "družstev" in ownership.lower():
+        if c.get("source") == "Bezrealitky" and bz_first:
+            baseline.append(record); listings[c["id"]] = record
+            continue
+        own, text, facts, imgs = details_for({**c, "images": images})
+        if "družstev" in own.lower() or "DRUZ" in own.upper():
             listings[c["id"]] = {**record, "excluded": "družstevní"}
             continue
-
-        if first_run:
-            record["digested"] = True         # already sent in the go-live email
-            baseline.append(record)
-            listings[c["id"]] = record
-            continue
-
-        verdict = score(c, facts, text, images)
-        record.update({"score": verdict.get("score", 0), "fit": verdict.get("fit", "")})
+        v = score(c, facts, text, imgs)
+        record.update({"score": v.get("score", 0), "fit": v.get("fit", "")})
         listings[c["id"]] = record
-        prefix = "Price drop · " if old_price else ""
-        subject = f"🏠 {prefix}{label(c)} · {c['per_m2'] // 1000}k/m² · Claude {verdict.get('score', '?')}/10"
-        send_email(subject, alert_html(c, verdict, images[0] if images else None, old_price))
-        new_alerts += 1
+        scored.append((c, v, imgs[0] if imgs else None, old_price))
         time.sleep(1)
 
+    scored.sort(key=lambda t: (-int(t[1].get("score") or 0), t[0]["priority"]))
+    warn = ("<p><b>Warning:</b> Sreality returned no listings today; its feed may have changed.</p>"
+            if sr_total == 0 else "")
+    if scored:
+        body = warn + "".join(card_html(*t) for t in scored)
+        subject = (f"🏠 {len(scored)} new match{'es' if len(scored) != 1 else ''} · "
+                   f"top: {label(scored[0][0])} · Claude {scored[0][1].get('score', '?')}/10")
+    else:
+        body = warn + "<p>No new matching flats since the last report.</p>"
+        subject = "Listing alert: no new matches today"
     if baseline:
-        send_email(f"Listing alert is live: {len(baseline)} flats currently match",
-                   "<p>These match the filters today. From now on you'll get an email for each new "
-                   "match, with Claude's verdict.</p>" + digest_html(baseline))
+        body += (f"<hr><h3>Bezrealitky added as a source: {len(baseline)} flats currently match</h3>"
+                 + table_html(baseline))
+    send_email(subject, body)
 
-    # 7:00 digest of yesterday's matches
-    if now.hour >= 7 and state.get("last_digest") != today and not first_run:
-        yesterday = [e for e in listings.values()
-                     if e.get("day") and e["day"] < today and e["day"] >= state.get("last_digest", "")
-                     and not e.get("excluded") and e.get("digested") is not True]
-        if yesterday:
-            yesterday.sort(key=lambda e: (e["priority"], -int(e.get("score") or 0)))
-            send_email(f"Daily digest: {len(yesterday)} matches", digest_html(yesterday))
-            for e in yesterday:
-                e["digested"] = True
-        state["last_digest"] = today
-
+    if scheduled:
+        state["last_run"] = today
     save_state(state)
-    print(f"Sent {new_alerts} alerts" + (f"; baseline of {len(baseline)}" if baseline else ""))
+    print(f"Report sent: {len(scored)} scored" + (f", Bezrealitky baseline {len(baseline)}" if baseline else ""))
+
+
+def label(c):
+    return f"P{c['district']} · {c['cadastral']} · {c['area']} m²"
 
 
 if __name__ == "__main__":
