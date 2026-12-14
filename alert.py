@@ -147,9 +147,6 @@ def parse(e):
     price = find_price(e)
     if not price:
         STATS["no_price"] += 1
-        if not STATS["keys_shown"]:
-            print("No price found; listing fields are:", sorted(k for k in e if "image" not in k))
-            STATS["keys_shown"] = True
         return None
     if price < 500_000:
         return None
@@ -213,7 +210,7 @@ query AdvertList($limit: Int, $offset: Int) {
               ownership: [OSOBNI], surfaceFrom: %d, surfaceTo: %d,
               limit: $limit, offset: $offset, order: TIMEORDER_DESC) {
     totalCount
-    list { id uri price surface address(locale: CS) disposition ownership mainImage { url } }
+    list { id uri price surface address(locale: CS) disposition ownership }
   }
 }""" % (MIN_M2, MAX_M2)
 BZ_LIST_MINIMAL = """
@@ -226,7 +223,7 @@ query AdvertList($limit: Int, $offset: Int) {
 }"""
 BZ_DETAIL = """
 query Advert($id: ID!) {
-  advert(id: $id) { description(locale: CS) ownership etage lift condition publicImages { url } }
+  advert(id: $id) { description(locale: CS) ownership etage lift condition }
 }"""
 
 
@@ -275,7 +272,7 @@ def parse_bz(a):
     per_m2 = price / area
     if per_m2 > CAP_BY_DISTRICT.get(district, DEFAULT_CAP):
         return None
-    img = (a.get("mainImage") or {}).get("url")
+    img = None
     disp = str(a.get("disposition") or "").replace("DISP_", "").replace("_", "+").lower()
     return {
         "id": f"bz-{a['id']}", "name": f"Prodej bytu {disp} {int(area)} m²".replace("  ", " "),
@@ -291,7 +288,7 @@ def bz_detail(bz_id):
         d = _bz_post(BZ_DETAIL, {"id": bz_id.removeprefix("bz-")})["advert"] or {}
     except Exception as exc:
         return "", "", f"(details unavailable: {exc})", []
-    imgs = [i.get("url") for i in (d.get("publicImages") or []) if i.get("url")][:4]
+    imgs = []
     facts = json.dumps({k: d.get(k) for k in ("ownership", "etage", "lift", "condition")}, ensure_ascii=False)
     return str(d.get("ownership") or ""), d.get("description") or "", facts, imgs
 
@@ -321,7 +318,7 @@ def score(c, facts, text, images):
             content += [{"type": "image", "source": {"type": "url", "url": u}} for u in images]
         msg = client.messages.create(model=MODEL, max_tokens=600, system=SCORING_PROMPT,
                                      messages=[{"role": "user", "content": content}])
-        raw = msg.content[0].text
+        raw = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text")
         return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
 
     try:
@@ -330,6 +327,7 @@ def score(c, facts, text, images):
         try:
             return ask(False)
         except Exception as exc:
+            print(f"Claude scoring failed: {type(exc).__name__}: {str(exc)[:300]}")
             return {"fit": f"Claude scoring failed ({type(exc).__name__})", "score": 0}
 
 
@@ -407,6 +405,9 @@ def main():
         time.sleep(1)
     bz_raw = fetch_bezrealitky()
     bz = [c for c in (parse_bz(a) for a in bz_raw) if c]
+    if bz_raw and not bz:
+        print("Bezrealitky sample addresses:", [a.get("address") for a in bz_raw[:5]],
+              "sample surface/price:", [(a.get("surface"), a.get("price")) for a in bz_raw[:3]])
     candidates += bz
     print(f"Sreality {sr_total} fetched; Bezrealitky {len(bz_raw)} fetched; "
           f"{len(candidates)} pass the rules ({len(bz)} from Bezrealitky)")
