@@ -94,6 +94,47 @@ def fetch_district(district_id, max_price, simple=False):
     return out
 
 
+def discover():
+    """Print the shape of Sreality's newer v1 search feed so the parser can be adapted.
+    Only public listing data is printed."""
+    base = "https://www.sreality.cz/api/v1/estates/search"
+    tries = [
+        {"category_main_cb": 1, "category_type_cb": 1, "locality_region_id": 10, "locality_district_id": 5002, "per_page": 3, "offset": 0},
+        {"category_main_cb": 1, "category_type_cb": 1, "locality_region_id": 10, "per_page": 3},
+        {"per_page": 3},
+    ]
+    for i, params in enumerate(tries, 1):
+        try:
+            r = requests.get(base, params=params, headers=HEADERS, timeout=30)
+            print(f"Discover {i}: HTTP {r.status_code}, {len(r.content)} bytes, params {params}")
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            print("  top-level keys:", list(data)[:20] if isinstance(data, dict) else type(data).__name__)
+            items = None
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(v, list) and v and isinstance(v[0], dict):
+                        items = v; print(f"  listings under key '{k}', {len(v)} items"); break
+                    if isinstance(v, dict):
+                        for k2, v2 in v.items():
+                            if isinstance(v2, list) and v2 and isinstance(v2[0], dict):
+                                items = v2; print(f"  listings under '{k}.{k2}', {len(v2)} items"); break
+                    if items: break
+                for k in ("pagination", "result_size", "total", "count", "meta"):
+                    if k in data:
+                        print(f"  {k}: {json.dumps(data[k], ensure_ascii=False)[:300]}")
+            if items:
+                print("  first listing:", json.dumps(items[0], ensure_ascii=False)[:2500])
+                hid = items[0].get("hash_id") or items[0].get("id") or items[0].get("hashId")
+                if hid:
+                    d = requests.get(f"https://www.sreality.cz/api/v1/estates/{hid}", headers=HEADERS, timeout=30)
+                    print(f"  detail HTTP {d.status_code}:", d.text[:2500] if d.status_code == 200 else "")
+            return
+        except Exception as exc:
+            print(f"Discover {i} failed: {type(exc).__name__}: {exc}")
+
+
 def probe():
     """Print what Sreality answers to the simplest request, to diagnose blocks or API changes."""
     try:
@@ -263,6 +304,7 @@ def main():
     # Health check: nothing at all came back
     if raw_total == 0:
         probe()
+        discover()
         state["empty_runs"] = state.get("empty_runs", 0) + 1
         if state["empty_runs"] >= 6 and state.get("health_sent") != today:
             send_email("Listing alert: no listings found for an hour",
