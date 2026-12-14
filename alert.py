@@ -255,15 +255,26 @@ def fetch_bezrealitky():
     return []
 
 
+BZ_CITYPART = {"Vinohrady": 2, "Nové Město": 1, "Vyšehrad": 2, "Žižkov": 3, "Staré Město": 1,
+               "Malá Strana": 1, "Josefov": 1, "Hradčany": 1, "Vršovice": 10}
+
+
 def parse_bz(a):
     addr = a.get("address") or ""
-    m = re.search(r"Praha\s*(\d+)\s*[-–]\s*([^,]+)", addr)
+    m = re.search(r"Praha\s*(\d*)\s*[-–]\s*([^,]+)", addr)
     area, price = a.get("surface"), a.get("price")
     if not m or not area or not price:
         return None
-    district, cad = int(m.group(1)), m.group(2).strip()
-    if district not in AREAS or cad not in AREAS[district][2]:
-        return None
+    cad = m.group(2).strip()
+    if m.group(1):
+        district = int(m.group(1))
+        if district not in AREAS or cad not in AREAS[district][2]:
+            return None
+    else:
+        # Bezrealitky gives only the city part; Nusle is left out because most of it is Prague 4
+        district = BZ_CITYPART.get(cad)
+        if not district:
+            return None
     area = float(area)
     if not (MIN_M2 <= area <= MAX_M2) or price < 500_000:
         return None
@@ -316,9 +327,13 @@ def score(c, facts, text, images):
         content = [{"type": "text", "text": body}]
         if with_images:
             content += [{"type": "image", "source": {"type": "url", "url": u}} for u in images]
-        msg = client.messages.create(model=MODEL, max_tokens=600, system=SCORING_PROMPT,
+        msg = client.messages.create(model=MODEL, max_tokens=2000, system=SCORING_PROMPT,
+                                     thinking={"type": "disabled"},
                                      messages=[{"role": "user", "content": content}])
         raw = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text")
+        if "{" not in raw:
+            raise ValueError(f"no JSON in reply (stop_reason={msg.stop_reason}, "
+                             f"blocks={[getattr(b, 'type', '?') for b in msg.content]}, text={raw[:200]!r})")
         return json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
 
     try:
