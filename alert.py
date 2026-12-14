@@ -65,23 +65,26 @@ def save_state(state):
 
 
 # ---------------------------------------------------------------- Sreality
-def fetch_district(district_id, max_price):
-    """All flats for sale in one district inside the size and price band."""
+def fetch_district(district_id, max_price, simple=False):
+    """All flats for sale in one district inside the size and price band.
+    simple=True drops the server-side size/price filters (they are applied in parse() anyway)."""
     out, page = [], 1
-    while page <= 10:
+    while page <= (20 if simple else 10):
         params = {
             "category_main_cb": 1,          # flats
             "category_type_cb": 1,          # sale
             "locality_region_id": 10,       # Praha
             "locality_district_id": district_id,
-            "usable_area": f"{MIN_M2}|{MAX_M2}",
-            "czk_price_summary_order2": f"0|{max_price}",
             "per_page": 60,
             "page": page,
             "tms": int(time.time() * 1000),
         }
+        if not simple:
+            params["usable_area"] = f"{MIN_M2}|{MAX_M2}"
+            params["czk_price_summary_order2"] = f"0|{max_price}"
         r = requests.get(API, params=params, headers=HEADERS, timeout=30)
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
         estates = r.json().get("_embedded", {}).get("estates", [])
         out.extend(estates)
         if len(estates) < 60:
@@ -89,6 +92,17 @@ def fetch_district(district_id, max_price):
         page += 1
         time.sleep(1)
     return out
+
+
+def probe():
+    """Print what Sreality answers to the simplest request, to diagnose blocks or API changes."""
+    try:
+        r = requests.get(API, params={"category_main_cb": 1, "category_type_cb": 1, "per_page": 1},
+                         headers=HEADERS, timeout=30)
+        print(f"Probe: HTTP {r.status_code}, type {r.headers.get('content-type', '?')}, "
+              f"{len(r.content)} bytes, final URL host {requests.utils.urlparse(r.url).netloc}")
+    except Exception as exc:
+        print(f"Probe failed: {type(exc).__name__}")
 
 
 def fetch_detail(hash_id):
@@ -234,8 +248,12 @@ def main():
         try:
             estates = fetch_district(did, max_price)
         except Exception as exc:
-            print(f"District {district}: fetch failed ({type(exc).__name__})")
-            continue
+            print(f"District {district}: filtered fetch failed ({exc}); retrying without filters")
+            try:
+                estates = fetch_district(did, max_price, simple=True)
+            except Exception as exc2:
+                print(f"District {district}: fetch failed ({exc2})")
+                continue
         raw_total += len(estates)
         candidates += [c for c in (parse(e) for e in estates) if c]
         time.sleep(1)
@@ -244,6 +262,7 @@ def main():
 
     # Health check: nothing at all came back
     if raw_total == 0:
+        probe()
         state["empty_runs"] = state.get("empty_runs", 0) + 1
         if state["empty_runs"] >= 6 and state.get("health_sent") != today:
             send_email("Listing alert: no listings found for an hour",
